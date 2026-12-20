@@ -7,6 +7,38 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
+
+# ==========================================
+# 0. LOCAL .ENV LOADER (100% Standard Library)
+# ==========================================
+
+def load_env(filename: str = ".env") -> None:
+    """
+    Script ke same folder mein maujood .env file se keys load karta hai.
+    Terminal mein pehle se set env variables ko overwrite nahi karta.
+    """
+    env_path = Path(__file__).resolve().parent / filename
+    if not env_path.is_file():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+
+        if key:
+            os.environ.setdefault(key, value)
+
 
 # ==========================================
 # 1. SAFETY WHITELIST & LLM INSTRUCTIONS
@@ -143,13 +175,11 @@ def decode_llm_response(raw_text: str) -> tuple[str, list[str], list[dict]]:
     """LLM ke raw text se clean JSON nikal kar goal, inferences aur steps deta hai."""
     cleaned = raw_text.strip()
 
-    # Agar model ne ```json ... ``` laga diya ho to use hatao
     if cleaned.startswith("```"):
         parts = cleaned.split("\n", 1)
         if len(parts) == 2:
             cleaned = parts[1].rsplit("```", 1)[0].strip()
 
-    # Agar JSON ke aage-peeche extra text aa gaya ho to sirf {...} hissa nikalo
     if not cleaned.startswith("{"):
         start = cleaned.find("{")
         end = cleaned.rfind("}")
@@ -198,7 +228,6 @@ def build_algorithm(raw_steps: list[dict]) -> list[ActionNode]:
         if run_if not in ALLOWED_RUN_IF:
             raise ValueError(f"Step '{step_id}' mein invalid run_if: '{run_if}'")
 
-        # Khali string ko None maan lo
         if isinstance(depends_on, str):
             depends_on = depends_on.strip() or None
         elif depends_on is not None:
@@ -212,7 +241,6 @@ def build_algorithm(raw_steps: list[dict]) -> list[ActionNode]:
             run_if=run_if,
         )
 
-    # Topological Sort (DFS) - circular aur missing dependencies bhi pakadta hai
     ordered: list[ActionNode] = []
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -288,7 +316,6 @@ def execute_node(node: ActionNode, state: dict[str, dict], require_approval: boo
     """Ek single ActionNode ko macOS native tool ke zariye execute karta hai."""
     params = _resolve_params(node.params, state)
 
-    # Safety Gate: shell ya applescript chalane se pehle user ki permission lo
     if require_approval and node.action in {"shell", "applescript"}:
         preview = params.get("command") or params.get("script") or ""
         answer = input(f"  [Approval Required] Run {node.action}: `{preview}` ? [y/N]: ")
@@ -300,7 +327,7 @@ def execute_node(node: ActionNode, state: dict[str, dict], require_approval: boo
             seconds = float(params.get("seconds", 1))
         except (TypeError, ValueError):
             return {"ok": False, "output": "Invalid seconds value"}
-        seconds = max(0.0, min(seconds, 60.0))  # Max 60 sec safety limit
+        seconds = max(0.0, min(seconds, 60.0))
         time.sleep(seconds)
         return {"ok": True, "output": f"waited {seconds}s"}
 
@@ -427,7 +454,38 @@ DEMO_LLM_RESPONSE = r"""
 """
 
 
+def _resolve_cloud_config() -> tuple[str, str, str] | None:
+    """Reads cloud API config from .env or OS environment variables."""
+    llm_key = (os.getenv("LLM_API_KEY") or "").strip()
+    if llm_key:
+        return (
+            (os.getenv("LLM_BASE_URL") or "").strip() or "https://api.openai.com/v1",
+            (os.getenv("LLM_MODEL") or "").strip() or "gpt-4o-mini",
+            llm_key,
+        )
+
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if gemini_key:
+        return (
+            (os.getenv("GEMINI_BASE_URL") or "").strip()
+            or "https://generativelanguage.googleapis.com/v1beta/openai",
+            (os.getenv("GEMINI_MODEL") or "").strip() or "gemini-3.5-flash-lite",
+            gemini_key,
+        )
+
+    openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if openai_key:
+        return (
+            (os.getenv("OPENAI_BASE_URL") or "").strip() or "https://api.openai.com/v1",
+            (os.getenv("OPENAI_MODEL") or "").strip() or "gpt-4o-mini",
+            openai_key,
+        )
+
+    return None
+
 def main() -> None:
+    load_env()
+
     print("=== Plain Python macOS Automation Agent ===")
     print("Mode chunein:")
     print("  1. Offline Demo Mode (bina internet/API ke turant test karein)")
@@ -442,20 +500,19 @@ def main() -> None:
         return
 
     if choice == "2":
-        base_url = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
-        model = os.getenv("LLM_MODEL", "llama3.2")
+        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        model = os.getenv("OLLAMA_MODEL", "llama3.2")
         api_key = "ollama"
         print(f"\nConnected to Local Ollama -> {base_url} (model: {model})")
 
     elif choice == "3":
-        # Default OpenAI rakha hai; Gemini ke liye env vars set kar sakte hain
-        base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
-        model = os.getenv("LLM_MODEL", "gpt-4o-mini")
-        api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
-        if not api_key:
-            print("\nError: API key nahi mili. Terminal mein pehle yeh chalayein:")
-            print('  export LLM_API_KEY="aapki_api_key_yahan..."')
+        config = _resolve_cloud_config()
+        if not config:
+            print("\nError: Koi API key nahi mili. Apni .env file mein inmein se koi ek add karein:")
+            print("  GEMINI_API_KEY=your_gemini_key")
+            print("  OPENAI_API_KEY=your_openai_key")
             return
+        base_url, model, api_key = config
         print(f"\nConnected to Cloud API -> {base_url} (model: {model})")
 
     else:
